@@ -6,12 +6,97 @@ import torch.nn.functional as F
 from torch.autograd import Variable
 import numpy as np
 
-import collections
 import math
 import copy
-torch.manual_seed(1)
-np.random.seed(1)
 
+import os
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.nn import Sequential, Linear, ReLU
+from torch_geometric.nn import GINConv, global_add_pool
+from torch_geometric.nn import global_mean_pool as gap, global_max_pool as gmp
+from MoleculeACE import calc_rmse
+
+os.environ['CUDA_LAUNCH_BLOCKING'] = "1"
+
+class MolTrans():
+    def __init__(self, args, logger, config):
+        self.args = args
+        # based on the reported performance in GraphDTA paper, 
+        # we use GIN as the best-performing model
+        config['batch_size'] = 50
+        self.model = BIN_Interaction_Flat(**config)
+        if args.gpu is not None:
+            self.device = torch.device("cuda:%d" % args.gpu)
+            logger.info("Using GPU: %d" % args.gpu)
+        else:
+            self.device = torch.device("cpu")
+            logger.info("Using CPU")
+        self.model = self.model.to(self.device)
+
+        self.LR = 1e-4
+        self.NUM_EPOCHS = 50
+        self.LOG_INTERVAL = 1000
+        logger.info("Batch size %d, Learning rate %f, Num epochs %d" %
+                    (config['batch_size'], self.LR, self.NUM_EPOCHS))
+        
+        self.loss = nn.MSELoss()
+        self.optimizer = torch.optim.Adam(self.model.parameters(), lr=self.LR)
+        self.best_rmse = 1000
+        self.best_model = None
+
+    def train(self, args, logger, train_loader, val_loader=None):
+        for epoch in range(self.NUM_EPOCHS):
+            self.model.train()
+            for batch_idx, (d, p, d_mask, p_mask, label) in enumerate(train_loader):
+                d = d.long().to(self.device)
+                p = p.long().to(self.device)
+                d_mask = d_mask.long().to(self.device)
+                p_mask = p_mask.long().to(self.device)
+                score = self.model(d, p, d_mask, p_mask)
+
+                self.optimizer.zero_grad()
+                label = Variable(torch.from_numpy(np.array(label)).float()).to(self.device)
+                loss = self.loss(score, label)
+                loss.backward()
+                self.optimizer.step()
+
+                if batch_idx % self.LOG_INTERVAL == 0:
+                    logger.info('Train epoch: {} [{}/{} ({:.0f}%)]\tLoss: {:.6f}'.format(epoch,
+                                        batch_idx * len(label), len(train_loader.dataset), 
+                                        100. * batch_idx / len(train_loader), loss.item()))
+            if len(val_loader) > 0:
+                label, pred = self.predict(val_loader)
+            else:
+                label, pred = self.predict(train_loader)
+            rmse = calc_rmse(label, pred)
+            if rmse < self.best_rmse:
+                self.best_rmse = rmse
+                self.save_model(args.save_path)
+                self.best_model = self.model
+            logger.info('Epoch: {}, RMSE: {:.4f}, Best RMSE: {:.4f}'.format(epoch, rmse, self.best_rmse))
+        return self.best_model
+    
+    def predict(self, loader):
+        self.model.eval()
+        total_preds = torch.Tensor()
+        total_labels = torch.Tensor()
+        with torch.no_grad():
+            for batch_idx, (d, p, d_mask, p_mask, label) in enumerate(loader):
+                d = d.to(self.device)
+                p = p.to(self.device)
+                d_mask = d_mask.to(self.device)
+                p_mask = p_mask.to(self.device)
+                score = self.model(d.long(), p.long(), d_mask.long(), p_mask.long())
+                label = Variable(torch.from_numpy(np.array(label)).float()).to(self.device)
+
+                total_preds = torch.cat((total_preds, score.cpu()), 0)
+                total_labels = torch.cat((total_labels, label.view(-1, 1).cpu()), 0)
+        return total_labels.numpy().flatten(), total_preds.numpy().flatten()
+
+    def save_model(self, path):
+        torch.save(self.model.state_dict(), os.path.join(path, 'MolTrans.pt'))
 
 class BIN_Interaction_Flat(nn.Sequential):
     '''
@@ -49,8 +134,12 @@ class BIN_Interaction_Flat(nn.Sequential):
         self.demb = Embeddings(self.input_dim_drug, self.emb_size, self.max_d, self.dropout_rate)
         self.pemb = Embeddings(self.input_dim_target, self.emb_size, self.max_p, self.dropout_rate)
         
-        self.d_encoder = Encoder_MultipleLayers(self.n_layer, self.hidden_size, self.intermediate_size, self.num_attention_heads, self.attention_probs_dropout_prob, self.hidden_dropout_prob)
-        self.p_encoder = Encoder_MultipleLayers(self.n_layer, self.hidden_size, self.intermediate_size, self.num_attention_heads, self.attention_probs_dropout_prob, self.hidden_dropout_prob)
+        self.d_encoder = Encoder_MultipleLayers(self.n_layer, self.hidden_size, self.intermediate_size,
+                                                self.num_attention_heads, self.attention_probs_dropout_prob,
+                                                self.hidden_dropout_prob)
+        self.p_encoder = Encoder_MultipleLayers(self.n_layer, self.hidden_size, self.intermediate_size,
+                                                self.num_attention_heads, self.attention_probs_dropout_prob,
+                                                self.hidden_dropout_prob)
         
         self.icnn = nn.Conv2d(1, 3, 3, padding = 0)
         
@@ -154,7 +243,10 @@ class Embeddings(nn.Module):
         
         words_embeddings = self.word_embeddings(input_ids)
         position_embeddings = self.position_embeddings(position_ids)
-
+        print(words_embeddings.shape)
+        print(position_embeddings.shape)
+        print(words_embeddings)
+        print(position_embeddings)
         embeddings = words_embeddings + position_embeddings
         embeddings = self.LayerNorm(embeddings)
         embeddings = self.dropout(embeddings)
