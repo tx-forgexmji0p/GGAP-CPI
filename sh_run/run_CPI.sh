@@ -56,7 +56,7 @@ elif [ "$mode" = "train" ]; then
                     --seed $seed \
                     --train_model $model \
                     --loss_weights "1 0 0" \
-                    --batch_size 256 \
+                    --batch_size 64 \
                     --dropout 0.0 \
                     --ablation $ablation \
                     --print
@@ -70,7 +70,7 @@ elif [ "$mode" = "retrain" ]; then
                         --train_model $model \
                         --model_path exp_results/$model/$filename/$seed \
                         --loss_weights "1 0 0" \
-                        --batch_size 64 \
+                        --batch_size 256 \
                         --dropout 0.0 \
                         --print
     else
